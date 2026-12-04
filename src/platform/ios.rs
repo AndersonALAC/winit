@@ -79,7 +79,7 @@
 
 use std::os::raw::c_void;
 
-use crate::event_loop::EventLoop;
+use crate::event_loop::{EventLoop, EventLoopClosed};
 use crate::monitor::{MonitorHandle, VideoModeHandle};
 use crate::window::{Window, WindowAttributes};
 
@@ -93,6 +93,25 @@ impl<T: 'static> EventLoopExtIOS for EventLoop<T> {
     fn idiom(&self) -> Idiom {
         self.event_loop.idiom()
     }
+}
+
+/// Deliver native UIKit input through the same callback boundary as native window events.
+/// Worker notifications should continue to use `EventLoopProxy::send_event`.
+pub trait EventLoopProxyExtIOS<T: 'static> {
+    /// Called on the main thread after a native input mutation completes, never from its
+    /// intermediate delegates. Reentrant/redraw/lifecycle states retain the normal queued wake.
+    fn send_native_event(&self, event: T) -> Result<(), EventLoopClosed<T>>;
+}
+
+/// Consume already-queued events at a native CADisplayLink opportunity.
+///
+/// Call on the main thread after publishing the platform opportunity, outside a native
+/// input mutation. Reentrant/redraw/lifecycle states retain their normal queued boundary.
+/// This uses the ordinary event queue and does not create a redraw or visual generation.
+pub fn dispatch_pending_native_events() {
+    let mtm = objc2_foundation::MainThreadMarker::new()
+        .expect("native event opportunities must run on the main thread");
+    crate::platform_impl::dispatch_native_proxy(mtm);
 }
 
 /// Additional methods on [`Window`] that are specific to iOS.
@@ -115,6 +134,14 @@ pub trait WindowExtIOS {
     /// and then calls
     /// [`-[UIViewController attemptRotationToDeviceOrientation]`](https://developer.apple.com/documentation/uikit/uiviewcontroller/1621400-attemptrotationtodeviceorientati?language=objc).
     fn set_valid_orientations(&self, valid_orientations: ValidOrientations);
+
+    /// TrackPaint patch: keep the rendered content still on the glass while the interface rotates.
+    ///
+    /// The default is `false`: the system rotation animation turns the whole view. With `true`,
+    /// `viewWillTransitionToSize:withTransitionCoordinator:` counter-rotates the view's sublayers
+    /// (the Metal layer) with the transition's duration and curve. Use it when the app keeps its
+    /// content fixed to the device by re-laying out and compensating its own camera.
+    fn set_keeps_content_fixed_during_rotation(&self, keeps: bool);
 
     /// Sets whether the [`Window`] prefers the home indicator hidden.
     ///
@@ -194,6 +221,35 @@ pub trait WindowExtIOS {
     fn recognize_rotation_gesture(&self, should_recognize: bool);
 }
 
+/// TrackPaint patch: whether the run-loop pass that began a content-fixed rotation is still
+/// uncommitted. The app defers its frame meanwhile, so that commit is never held back.
+pub fn rotation_commit_pending() -> bool {
+    crate::platform_impl::rotation_switch::commit_pending()
+}
+
+/// TrackPaint patch: the rotation hand-over trace (epoch ms + event) for UI-test evidence.
+pub fn rotation_switch_events() -> Vec<String> {
+    crate::platform_impl::rotation_switch::events()
+}
+
+/// TrackPaint patch: adds an app event to the rotation hand-over trace.
+pub fn record_rotation_event(event: String) {
+    crate::platform_impl::rotation_switch::record(|| event);
+}
+
+/// TrackPaint patch: marks the next main-surface present as the first frame drawn for the new
+/// interface orientation of a content-fixed rotation.
+pub fn arm_rotation_present_switch() {
+    crate::platform_impl::rotation_switch::arm();
+}
+
+/// TrackPaint patch: runs the main surface's native present (unchanged, on the calling surface
+/// owner thread). After the first frame drawn for a content-fixed rotation's new orientation it
+/// waits for that frame's GPU work and schedules removal of the rotation's cover snapshot.
+pub fn present_main_drawable(present: &mut dyn FnMut(), wait_for_gpu: &dyn Fn()) {
+    crate::platform_impl::rotation_switch::present(present, wait_for_gpu);
+}
+
 impl WindowExtIOS for Window {
     #[inline]
     fn set_scale_factor(&self, scale_factor: f64) {
@@ -203,6 +259,11 @@ impl WindowExtIOS for Window {
     #[inline]
     fn set_valid_orientations(&self, valid_orientations: ValidOrientations) {
         self.window.maybe_queue_on_main(move |w| w.set_valid_orientations(valid_orientations))
+    }
+
+    #[inline]
+    fn set_keeps_content_fixed_during_rotation(&self, keeps: bool) {
+        self.window.maybe_queue_on_main(move |w| w.set_keeps_content_fixed_during_rotation(keeps))
     }
 
     #[inline]

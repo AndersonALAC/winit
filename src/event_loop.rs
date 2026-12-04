@@ -550,6 +550,13 @@ pub struct EventLoopProxy<T: 'static> {
     event_loop_proxy: platform_impl::EventLoopProxy<T>,
 }
 
+#[cfg(target_os = "ios")]
+impl<T: 'static> crate::platform::ios::EventLoopProxyExtIOS<T> for EventLoopProxy<T> {
+    fn send_native_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
+        self.event_loop_proxy.send_native_event(event)
+    }
+}
+
 impl<T: 'static> Clone for EventLoopProxy<T> {
     fn clone(&self) -> Self {
         Self { event_loop_proxy: self.event_loop_proxy.clone() }

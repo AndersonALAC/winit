@@ -610,6 +610,26 @@ pub(crate) fn handle_nonuser_events<I: IntoIterator<Item = EventWrapper>>(
     }
 }
 
+/// Native text enters after the outer UITextInput mutation completes. Worker/main-queue
+/// dispatch delayed Neko's first edit by 40-52 ms; entering intermediate TextKit delegates
+/// was reentrant. This uses the same native event queue and application callback guard.
+pub(crate) fn dispatch_native_proxy(mtm: MainThreadMarker) {
+    let this = AppState::get_mut(mtm);
+    let ready = matches!(this.state(), AppStateImpl::ProcessingEvents { .. });
+    if std::env::var_os("TRACKPAINT_TRACE_FRAME_PHASES").is_some() {
+        tracing::info!(target: "trackpaint::ux_diag", event = "ios-native-proxy-dispatch",
+            ready);
+    }
+    drop(this);
+    if ready {
+        let _batch = super::native_batch::NativeBatch::enter();
+        handle_nonuser_event(
+            mtm,
+            EventWrapper::StaticEvent(Event::UserEvent(HandlePendingUserEvents)),
+        );
+    }
+}
+
 fn handle_user_events(mtm: MainThreadMarker) {
     let mut this = AppState::get_mut(mtm);
     let (mut handler, active_control_flow, processing_redraws) =
@@ -628,6 +648,7 @@ fn handle_user_events(mtm: MainThreadMarker) {
     }
     drop(this);
 
+    let _batch = super::native_batch::NativeBatch::enter();
     handler.handle_event(Event::UserEvent(HandlePendingUserEvents));
 
     loop {
@@ -666,6 +687,7 @@ fn handle_user_events(mtm: MainThreadMarker) {
 }
 
 pub(crate) fn send_occluded_event_for_all_windows(application: &UIApplication, occluded: bool) {
+    super::rotation_switch::set_occluded(occluded);
     let mtm = MainThreadMarker::from(application);
 
     let mut events = Vec::new();

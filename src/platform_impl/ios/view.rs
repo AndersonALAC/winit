@@ -9,13 +9,16 @@ use objc2_ui_kit::{
     UICoordinateSpace, UIEvent, UIForceTouchCapability, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIGestureRecognizerState, UIKeyInput, UIPanGestureRecognizer,
     UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer,
-    UITextInputTraits, UITouch, UITouchPhase, UITouchType, UITraitEnvironment, UIView,
+    UITextInputTraits, UITouch, UITouchPhase, UITouchProperties, UITouchType, UITraitEnvironment,
+    UIView,
 };
 
 use super::app_state::{self, EventWrapper};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
-use crate::event::{ElementState, Event, Force, KeyEvent, Touch, TouchPhase, WindowEvent};
+use crate::event::{
+    ElementState, Event, Force, KeyEvent, PointerPressure, Touch, TouchPhase, WindowEvent,
+};
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
 use crate::platform_impl::platform::DEVICE_ID;
 use crate::platform_impl::KeyEventExtra;
@@ -31,6 +34,11 @@ pub struct WinitViewState {
     rotation_last_delta: Cell<CGFloat>,
     pinch_last_delta: Cell<CGFloat>,
     pan_last_delta: Cell<CGPoint>,
+
+    // TrackPaint patch: the host's requested content scale (`with_scale_factor`,
+    // `set_scale_factor`). UIKit resets a view's content scale to its screen's point scale when
+    // the view joins a window; the requested scale stays the view's scale.
+    requested_scale: Cell<Option<CGFloat>>,
 }
 
 declare_class!(
@@ -48,6 +56,13 @@ declare_class!(
     }
 
     unsafe impl WinitView {
+        // TrackPaint patch: see `WinitViewController::editing_interaction_configuration`. The
+        // first responder is asked before its view controller.
+        #[method(editingInteractionConfiguration)]
+        fn editing_interaction_configuration(&self) -> isize {
+            0
+        }
+
         #[method(drawRect:)]
         fn draw_rect(&self, rect: CGRect) {
             let mtm = MainThreadMarker::new().unwrap();
@@ -72,7 +87,11 @@ declare_class!(
             let screen = window.screen();
             let screen_space = screen.coordinateSpace();
             let screen_frame = self.convertRect_toCoordinateSpace(window_bounds, &screen_space);
-            let scale_factor = screen.scale();
+            // TrackPaint patch: the view's own content scale (the host may set the native scale,
+            // `WindowAttributesExtIOS::with_scale_factor`), as `Window::scale_factor` and the
+            // touch conversion use; the screen's point scale gave a drawable size that disagreed
+            // with the layer's.
+            let scale_factor = self.contentScaleFactor();
             let size = crate::dpi::LogicalSize {
                 width: screen_frame.size.width as f64,
                 height: screen_frame.size.height as f64,
@@ -86,7 +105,17 @@ declare_class!(
             if view_frame != window_bounds {
                 self.setFrame(window_bounds);
             }
-
+            // TrackPaint patch: cover a content-fixed rotation laid out before its transition
+            // callback, in the same commit as the new bounds.
+            unsafe {
+                let scene: Option<Retained<objc2::runtime::AnyObject>> =
+                    msg_send_id![&window, windowScene];
+                if let Some(scene) = scene {
+                    let orientation: isize = msg_send![&scene, interfaceOrientation];
+                    let layer: Retained<objc2::runtime::AnyObject> = msg_send_id![self, layer];
+                    super::rotation_switch::note_layout(self, &layer, orientation);
+                }
+            }
             app_state::handle_nonuser_event(
                 mtm,
                 EventWrapper::StaticEvent(Event::WindowEvent {
@@ -99,6 +128,11 @@ declare_class!(
         #[method(setContentScaleFactor:)]
         fn set_content_scale_factor(&self, untrusted_scale_factor: CGFloat) {
             let mtm = MainThreadMarker::new().unwrap();
+            let untrusted_scale_factor =
+                self.ivars().requested_scale.get().unwrap_or(untrusted_scale_factor);
+            if self.window().is_some() && self.contentScaleFactor() == untrusted_scale_factor {
+                return;
+            }
             let _: () =
                 unsafe { msg_send![super(self), setContentScaleFactor: untrusted_scale_factor] };
 
@@ -150,22 +184,80 @@ declare_class!(
 
         #[method(touchesBegan:withEvent:)]
         fn touches_began(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
+            for touch in touches {
+                super::native_batch::trace_touch("Began", touch.timestamp());
+            }
             self.handle_touches(touches)
         }
 
         #[method(touchesMoved:withEvent:)]
-        fn touches_moved(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            self.handle_touches(touches)
+        fn touches_moved(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            for touch in touches {
+                super::native_batch::trace_touch("Moved", touch.timestamp());
+            }
+            let Some(event) = event else {
+                self.handle_touches(touches);
+                return;
+            };
+
+            for touch in touches {
+                let touch_id = touch as *const UITouch as u64;
+                if let Some(samples) = unsafe { event.coalescedTouchesForTouch(touch) } {
+                    self.handle_touch_samples(samples.iter().map(|sample| (sample, touch_id)));
+                } else {
+                    self.handle_touch_samples(std::iter::once((touch, touch_id)));
+                }
+            }
         }
 
         #[method(touchesEnded:withEvent:)]
         fn touches_ended(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
+            for touch in touches {
+                super::native_batch::trace_touch("Ended", touch.timestamp());
+            }
             self.handle_touches(touches)
         }
 
         #[method(touchesCancelled:withEvent:)]
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
+            for touch in touches {
+                super::native_batch::trace_touch("Cancelled", touch.timestamp());
+            }
             self.handle_touches(touches)
+        }
+
+        // TrackPaint: UIKit delivers the final value of a Pencil force it first reported as an
+        // estimate here, matched to the original sample by `estimationUpdateIndex`.
+        #[method(touchesEstimatedPropertiesUpdated:)]
+        fn touches_estimated_properties_updated(&self, touches: &NSSet<UITouch>) {
+            let window = self.window().unwrap();
+            let mut events = Vec::new();
+            for touch in touches {
+                let expecting = unsafe { touch.estimatedPropertiesExpectingUpdates() };
+                if expecting.contains(UITouchProperties::UITouchPropertyForce) {
+                    continue;
+                }
+                let (Some(update_index), Some(force)) =
+                    (estimation_update_index(touch), self.touch_force(touch))
+                else {
+                    continue;
+                };
+                // Updates can also end without a measurement ("no longer expected").
+                let estimated = unsafe { touch.estimatedProperties() }
+                    .contains(UITouchProperties::UITouchPropertyForce);
+                events.push(EventWrapper::StaticEvent(Event::WindowEvent {
+                    window_id: RootWindowId(window.id()),
+                    event: WindowEvent::PointerPressure(PointerPressure::TouchForceUpdated {
+                        update_index,
+                        force,
+                        estimated,
+                    }),
+                }));
+            }
+            if !events.is_empty() {
+                let mtm = MainThreadMarker::new().unwrap();
+                app_state::handle_nonuser_events(mtm, events);
+            }
         }
 
         #[method(pinchGesture:)]
@@ -183,7 +275,7 @@ declare_class!(
                 }
                 UIGestureRecognizerState::Ended => {
                     let last_scale: f64 = self.ivars().pinch_last_delta.replace(0.0);
-                    (TouchPhase::Moved, recognizer.scale() - last_scale)
+                    (TouchPhase::Ended, recognizer.scale() - last_scale)
                 }
                 UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed => {
                     self.ivars().rotation_last_delta.set(0.0);
@@ -368,6 +460,9 @@ impl WinitView {
             rotation_last_delta: Cell::new(0.0),
             pinch_last_delta: Cell::new(0.0),
             pan_last_delta: Cell::new(CGPoint { x: 0.0, y: 0.0 }),
+            requested_scale: Cell::new(
+                window_attributes.platform_specific.scale_factor.map(|scale| scale as CGFloat),
+            ),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
 
@@ -378,6 +473,11 @@ impl WinitView {
         }
 
         this
+    }
+
+    pub(crate) fn request_content_scale(&self, scale_factor: CGFloat) {
+        self.ivars().requested_scale.set(Some(scale_factor));
+        self.setContentScaleFactor(scale_factor);
     }
 
     fn window(&self) -> Option<Retained<WinitUIWindow>> {
@@ -474,45 +574,80 @@ impl WinitView {
         }
     }
 
-    fn handle_touches(&self, touches: &NSSet<UITouch>) {
-        let window = self.window().unwrap();
-        let mut touch_events = Vec::new();
-        let os_supports_force = app_state::os_capabilities().force_touch;
-        for touch in touches {
-            let logical_location = touch.locationInView(None);
-            let touch_type = touch.r#type();
-            let force = if os_supports_force {
-                let trait_collection = self.traitCollection();
-                let touch_capability = trait_collection.forceTouchCapability();
-                // Both the OS _and_ the device need to be checked for force touch support.
-                if touch_capability == UIForceTouchCapability::Available
-                    || touch_type == UITouchType::Pencil
-                {
-                    let force = touch.force();
-                    let max_possible_force = touch.maximumPossibleForce();
-                    let altitude_angle: Option<f64> = if touch_type == UITouchType::Pencil {
-                        let angle = touch.altitudeAngle();
-                        Some(angle as _)
-                    } else {
-                        None
-                    };
-                    Some(Force::Calibrated {
-                        force: force as _,
-                        max_possible_force: max_possible_force as _,
-                        altitude_angle,
-                    })
-                } else {
-                    None
-                }
+    /// Calibrated force when both the OS and the device (or a Pencil) support it.
+    fn touch_force(&self, touch: &UITouch) -> Option<Force> {
+        let touch_type = touch.r#type();
+        let trait_collection = self.traitCollection();
+        let touch_capability = trait_collection.forceTouchCapability();
+        // Both the OS _and_ the device need to be checked for force touch support.
+        if touch_capability == UIForceTouchCapability::Available
+            || touch_type == UITouchType::Pencil
+        {
+            let force = touch.force();
+            let max_possible_force = touch.maximumPossibleForce();
+            let altitude_angle: Option<f64> = if touch_type == UITouchType::Pencil {
+                let angle = touch.altitudeAngle();
+                Some(angle as _)
             } else {
                 None
             };
-            let touch_id = touch as *const UITouch as u64;
+            Some(Force::Calibrated {
+                force: force as _,
+                max_possible_force: max_possible_force as _,
+                altitude_angle,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn handle_touches(&self, touches: &NSSet<UITouch>) {
+        self.handle_touch_samples(
+            touches
+                .into_iter()
+                .map(|touch| (touch, touch as *const UITouch as u64)),
+        );
+    }
+
+    fn handle_touch_samples<'a>(
+        &self,
+        touches: impl IntoIterator<Item = (&'a UITouch, u64)>,
+    ) {
+        let window = self.window().unwrap();
+        let mut touch_events = Vec::new();
+        let os_supports_force = app_state::os_capabilities().force_touch;
+        for (touch, touch_id) in touches {
+            let touch_type = touch.r#type();
+            // Apple Pencil reports a sub-point precise location for drawing; the plain location
+            // is rounded for hit testing and turns slow strokes into stair-stepped wobble.
+            // Fingers keep the hit-testing location.
+            let logical_location = if touch_type == UITouchType::Pencil {
+                unsafe { touch.preciseLocationInView(None) }
+            } else {
+                touch.locationInView(None)
+            };
+            let force = if os_supports_force { self.touch_force(touch) } else { None };
+            // TrackPaint: announce a force UIKit will update before the sample that carries it.
+            if force.is_some()
+                && touch_type == UITouchType::Pencil
+                && unsafe { touch.estimatedPropertiesExpectingUpdates() }
+                    .contains(UITouchProperties::UITouchPropertyForce)
+            {
+                if let Some(update_index) = estimation_update_index(touch) {
+                    touch_events.push(EventWrapper::StaticEvent(Event::WindowEvent {
+                        window_id: RootWindowId(window.id()),
+                        event: WindowEvent::PointerPressure(
+                            PointerPressure::TouchForceEstimated { id: touch_id, update_index },
+                        ),
+                    }));
+                }
+            }
             let phase = touch.phase();
             let phase = match phase {
                 UITouchPhase::Began => TouchPhase::Started,
                 UITouchPhase::Moved => TouchPhase::Moved,
-                // 2 is UITouchPhase::Stationary and is not expected here
+                // UIKit may include stationary historical samples in a coalesced move batch.
+                UITouchPhase::Stationary => TouchPhase::Moved,
                 UITouchPhase::Ended => TouchPhase::Ended,
                 UITouchPhase::Cancelled => TouchPhase::Cancelled,
                 _ => panic!("unexpected touch phase: {phase:?}"),
@@ -529,6 +664,7 @@ impl WinitView {
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::Touch(Touch {
                     device_id: DEVICE_ID,
+                    timestamp: std::time::Duration::try_from_secs_f64(touch.timestamp()).ok(),
                     id: touch_id,
                     location: physical_location,
                     force,
@@ -604,4 +740,9 @@ impl WinitView {
             }),
         );
     }
+}
+
+/// TrackPaint: the `estimationUpdateIndex` UIKit assigns to a sample with estimated properties.
+fn estimation_update_index(touch: &UITouch) -> Option<u64> {
+    unsafe { touch.estimationUpdateIndex() }.map(|index| index.as_u64())
 }

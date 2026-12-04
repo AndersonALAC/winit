@@ -43,6 +43,7 @@ mod event_processor;
 pub mod ffi;
 mod ime;
 mod monitor;
+mod tablet;
 mod util;
 mod window;
 mod xdisplay;
@@ -339,7 +340,8 @@ impl<T: 'static> EventLoop<T> {
             .select_xinput_events(
                 root,
                 ALL_DEVICES,
-                x11rb::protocol::xinput::XIEventMask::HIERARCHY,
+                x11rb::protocol::xinput::XIEventMask::HIERARCHY
+                    | x11rb::protocol::xinput::XIEventMask::DEVICE_CHANGED,
             )
             .expect_then_ignore_error("Failed to register for XInput2 device hotplug events");
 
@@ -974,6 +976,7 @@ fn mkdid(w: xinput::DeviceId) -> crate::event::DeviceId {
 #[derive(Debug)]
 pub struct Device {
     _name: String,
+    tablet: Option<tablet::Tablet>,
     scroll_axes: Vec<(i32, ScrollAxis)>,
     // For master devices, this is the paired device (pointer <-> keyboard).
     // For slave devices, this is the master.
@@ -994,7 +997,7 @@ enum ScrollOrientation {
 }
 
 impl Device {
-    fn new(info: &ffi::XIDeviceInfo) -> Self {
+    fn new(info: &ffi::XIDeviceInfo, conn: &XConnection) -> Self {
         let name = unsafe { CStr::from_ptr(info.name).to_string_lossy() };
         let mut scroll_axes = Vec::new();
 
@@ -1004,21 +1007,29 @@ impl Device {
                 let ty = unsafe { (*class_ptr)._type };
                 if ty == ffi::XIScrollClass {
                     let info = unsafe { &*(class_ptr as *const ffi::XIScrollClassInfo) };
-                    scroll_axes.push((info.number, ScrollAxis {
-                        increment: info.increment,
-                        orientation: match info.scroll_type {
-                            ffi::XIScrollTypeHorizontal => ScrollOrientation::Horizontal,
-                            ffi::XIScrollTypeVertical => ScrollOrientation::Vertical,
-                            _ => unreachable!(),
+                    scroll_axes.push((
+                        info.number,
+                        ScrollAxis {
+                            increment: info.increment,
+                            orientation: match info.scroll_type {
+                                ffi::XIScrollTypeHorizontal => ScrollOrientation::Horizontal,
+                                ffi::XIScrollTypeVertical => ScrollOrientation::Vertical,
+                                _ => unreachable!(),
+                            },
+                            position: 0.0,
                         },
-                        position: 0.0,
-                    }));
+                    ));
                 }
             }
         }
 
-        let mut device =
-            Device { _name: name.into_owned(), scroll_axes, attachment: info.attachment };
+        let tablet = tablet::Tablet::discover(info, conn, &name);
+        let mut device = Device {
+            _name: name.into_owned(),
+            tablet,
+            scroll_axes,
+            attachment: info.attachment,
+        };
         device.reset_scroll_position(info);
         device
     }

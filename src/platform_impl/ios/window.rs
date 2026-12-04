@@ -6,11 +6,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{class, declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_foundation::{
-    CGFloat, CGPoint, CGRect, CGSize, MainThreadBound, MainThreadMarker, NSObjectProtocol,
+    CGFloat, CGPoint, CGRect, CGSize, MainThreadBound, MainThreadMarker, NSObjectProtocol, NSSet,
 };
 use objc2_ui_kit::{
-    UIApplication, UICoordinateSpace, UIResponder, UIScreen, UIScreenOverscanCompensation,
-    UIViewController, UIWindow,
+    UIApplication, UICoordinateSpace, UIPress, UIPressesEvent, UIResponder, UIScreen,
+    UIScreenOverscanCompensation, UIView, UIViewController, UIWindow,
 };
 use tracing::{debug, warn};
 
@@ -20,7 +20,7 @@ use super::view_controller::WinitViewController;
 use crate::cursor::Cursor;
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
-use crate::event::{Event, WindowEvent};
+use crate::event::{ElementState, Event, WindowEvent};
 use crate::icon::Icon;
 use crate::platform::ios::{ScreenEdge, StatusBarStyle, ValidOrientations};
 use crate::platform_impl::platform::{
@@ -68,7 +68,31 @@ declare_class!(
                     event: WindowEvent::Focused(false),
                 }),
             );
+            super::keyboard::clear_modifiers(mtm, RootWindowId(self.id()));
             let _: () = unsafe { msg_send![super(self), resignKeyWindow] };
+        }
+
+        // TrackPaint patch: hardware keyboard presses (see `keyboard.rs`).
+        #[method(pressesBegan:withEvent:)]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if !self.handle_presses(presses, ElementState::Pressed) {
+                let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
+            }
+        }
+
+        #[method(pressesEnded:withEvent:)]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if !self.handle_presses(presses, ElementState::Released) {
+                let _: () = unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] };
+            }
+        }
+
+        #[method(pressesCancelled:withEvent:)]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if !self.handle_presses(presses, ElementState::Released) {
+                let _: () =
+                    unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
+            }
         }
     }
 );
@@ -104,6 +128,30 @@ impl WinitUIWindow {
     pub(crate) fn id(&self) -> WindowId {
         (self as *const Self as usize as u64).into()
     }
+
+    /// The canvas window takes a press unless a view in it is first responder (it edits text:
+    /// `WinitView` through `UIKeyInput`, or a host text view) or another controller is presented
+    /// over it (its own fields take keys).
+    fn handle_presses(&self, presses: &NSSet<UIPress>, state: ElementState) -> bool {
+        fn editing(view: &UIView) -> bool {
+            unsafe { view.isFirstResponder() || view.subviews().iter().any(|view| editing(&view)) }
+        }
+        let mtm = MainThreadMarker::new().unwrap();
+        let Some(controller) = self.rootViewController() else {
+            return false;
+        };
+        if self.subviews().iter().any(|view| editing(&view))
+            || unsafe { controller.presentedViewController() }.is_some()
+        {
+            return false;
+        }
+        super::keyboard::handle_presses(mtm, RootWindowId(self.id()), presses, state);
+        // A text view that resigned left no first responder; take it back for later presses.
+        if !unsafe { controller.isFirstResponder() } {
+            unsafe { controller.becomeFirstResponder() };
+        }
+        true
+    }
 }
 
 pub struct Inner {
@@ -127,7 +175,11 @@ impl Inner {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        self.window.setHidden(!visible)
+        if visible {
+            self.window.makeKeyAndVisible();
+        } else {
+            self.window.setHidden(true);
+        }
     }
 
     pub fn is_visible(&self) -> Option<bool> {
@@ -379,6 +431,9 @@ impl Inner {
         } else {
             unsafe {
                 self.view.resignFirstResponder();
+                // TrackPaint patch: the controller holds first responder so hardware key presses
+                // keep arriving (see `keyboard.rs`).
+                self.view_controller.becomeFirstResponder();
             }
         }
     }
@@ -495,7 +550,7 @@ impl Window {
             warn!("`WindowAttributes::max_inner_size` is ignored on iOS");
         }
 
-        // TODO: transparency, visible
+        // TODO: transparency
 
         #[allow(deprecated)]
         let main_screen = UIScreen::mainScreen(mtm);
@@ -528,7 +583,11 @@ impl Window {
         let view_controller = WinitViewController::new(mtm, &window_attributes, &view);
         let window = WinitUIWindow::new(mtm, &window_attributes, frame, &view_controller);
 
-        app_state::set_key_window(mtm, &window);
+        // Honor hidden-first construction: hosts install accessibility and prepare their
+        // first frame before exposing the native window.
+        if window_attributes.visible {
+            app_state::set_key_window(mtm, &window);
+        }
 
         // Like the Windows and macOS backends, we send a `ScaleFactorChanged` and `Resized`
         // event on window creation if the DPI factor != 1.0
@@ -602,7 +661,11 @@ impl Inner {
             "`WindowExtIOS::set_scale_factor` received an invalid hidpi factor"
         );
         let scale_factor = scale_factor as CGFloat;
-        self.view.setContentScaleFactor(scale_factor);
+        self.view.request_content_scale(scale_factor);
+    }
+
+    pub fn set_keeps_content_fixed_during_rotation(&self, keeps: bool) {
+        self.view_controller.set_keeps_content_fixed_during_rotation(keeps);
     }
 
     pub fn set_valid_orientations(&self, valid_orientations: ValidOrientations) {

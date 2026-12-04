@@ -2,9 +2,12 @@
 
 mod app_state;
 mod event_loop;
+mod keyboard;
+mod native_batch;
 mod monitor;
 mod notification_center;
 mod view;
+pub(crate) mod rotation_switch;
 mod view_controller;
 mod window;
 
@@ -12,6 +15,7 @@ use std::fmt;
 
 use crate::event::DeviceId as RootDeviceId;
 
+pub(crate) use self::app_state::dispatch_native_proxy;
 pub(crate) use self::event_loop::{
     ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle,
     PlatformSpecificEventLoopAttributes,

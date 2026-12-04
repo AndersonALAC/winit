@@ -26,7 +26,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
-    CreateWaitableTimerExW, GetCurrentThreadId, SetWaitableTimer,
+    CreateEventW, CreateWaitableTimerExW, GetCurrentThreadId, ResetEvent, SetEvent, SetWaitableTimer,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
@@ -45,13 +45,13 @@ use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-    RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
+    RegisterClassExW, RegisterWindowMessageA, SendNotifyMessageW, SetCursor, SetWindowPos, TranslateMessage,
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
     MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
     PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
     SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WMSZ_TOPRIGHT, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -104,8 +104,8 @@ use super::SelectedCursor;
 /// outside whether a event needs to be buffered, I decided not
 /// use `Event<Never>` for the shared runner state, but use unit
 /// as a placeholder so user events can be buffered as usual,
-/// the real `UserEvent` is pulled from the mpsc channel directly
-/// when the placeholder event is delivered to the event handler
+/// a finite snapshot of real `UserEvent`s is pulled from the same
+/// mpsc channel when its readiness placeholder reaches the handler
 pub(crate) struct UserEventPlaceholder;
 
 // here below, the generic `EventLoopRunnerShared<T>` is replaced with
@@ -154,6 +154,7 @@ pub(crate) enum ProcResult {
 pub struct EventLoop<T: 'static> {
     user_event_sender: Sender<T>,
     user_event_receiver: Receiver<T>,
+    user_event_readiness: Arc<UserEventReadiness>,
     window_target: RootAEL,
     msg_hook: Option<Box<dyn FnMut(*const c_void) -> bool + 'static>>,
     // It is a timer used on timed waits.
@@ -199,7 +200,16 @@ impl<T: 'static> EventLoop<T> {
             become_dpi_aware();
         }
 
+        // Create the owned kernel event before the HWND so a creation failure
+        // cannot leak the target window. Every proxy retains this same handle.
+        let user_event_signal = UserEventReadiness::create_signal()?;
         let thread_msg_target = create_event_target_window();
+        let user_event_readiness = Arc::new(UserEventReadiness {
+            signal: user_event_signal,
+            target_window: thread_msg_target,
+            thread_id,
+            state: Mutex::new(UserEventState { pending: 0, closed: false }),
+        });
 
         let runner_shared = Rc::new(EventLoopRunner::new(thread_msg_target));
 
@@ -213,6 +223,7 @@ impl<T: 'static> EventLoop<T> {
         Ok(EventLoop {
             user_event_sender,
             user_event_receiver,
+            user_event_readiness,
             window_target: RootAEL {
                 p: ActiveEventLoop { thread_id, thread_msg_target, runner_shared },
                 _marker: PhantomData,
@@ -242,26 +253,16 @@ impl<T: 'static> EventLoop<T> {
 
             let event_loop_windows_ref = &self.window_target;
             let user_event_receiver = &self.user_event_receiver;
+            let user_event_readiness = &self.user_event_readiness;
             // # Safety
             // We make sure to call runner.clear_event_handler() before
             // returning
             unsafe {
                 runner.set_event_handler(move |event| {
-                    // the shared `EventLoopRunner` is not parameterized
-                    // `EventLoopProxy::send_event()` calls `PostMessage`
-                    // to wakeup and dispatch a placeholder `UserEvent`,
-                    // when we received the placeholder event here, the
-                    // real UserEvent(T) should already be put in the
-                    // mpsc channel and ready to be pulled
-                    let event = match event.map_nonuser_event() {
-                        Ok(non_user_event) => non_user_event,
-                        Err(_user_event_placeholder) => Event::UserEvent(
-                            user_event_receiver
-                                .try_recv()
-                                .expect("user event signaled but not received"),
-                        ),
-                    };
-                    event_handler(event, event_loop_windows_ref)
+                    dispatch_event(
+                        event, user_event_receiver, user_event_readiness,
+                        &mut event_handler, event_loop_windows_ref,
+                    );
                 });
             }
         }
@@ -304,6 +305,7 @@ impl<T: 'static> EventLoop<T> {
             let runner = &self.window_target.p.runner_shared;
             let event_loop_windows_ref = &self.window_target;
             let user_event_receiver = &self.user_event_receiver;
+            let user_event_readiness = &self.user_event_readiness;
 
             // # Safety
             // We make sure to call runner.clear_event_handler() before
@@ -314,15 +316,10 @@ impl<T: 'static> EventLoop<T> {
             // event handler.
             unsafe {
                 runner.set_event_handler(move |event| {
-                    let event = match event.map_nonuser_event() {
-                        Ok(non_user_event) => non_user_event,
-                        Err(_user_event_placeholder) => Event::UserEvent(
-                            user_event_receiver
-                                .recv()
-                                .expect("user event signaled but not received"),
-                        ),
-                    };
-                    event_handler(event, event_loop_windows_ref)
+                    dispatch_event(
+                        event, user_event_receiver, user_event_readiness,
+                        &mut event_handler, event_loop_windows_ref,
+                    );
                 });
                 runner.wakeup();
             }
@@ -380,7 +377,10 @@ impl<T: 'static> EventLoop<T> {
         // `MsgWaitForMultipleObjectsEx`.
         //
         runner.prepare_wait();
-        wait_for_messages_impl(&mut self.high_resolution_timer, runner.control_flow(), timeout);
+        wait_for_messages_impl(
+            &mut self.high_resolution_timer, self.user_event_readiness.signal.as_raw_handle(),
+            runner.control_flow(), timeout,
+        );
         // Before we potentially exit, make sure to consistently emit an event for the wake up
         runner.wakeup();
     }
@@ -396,6 +396,12 @@ impl<T: 'static> EventLoop<T> {
         // flag will be set after dispatching `RedrawRequested` events.
         runner.interrupt_msg_dispatch.set(false);
 
+        // A failed or delayed modal bridge never owns readiness. Service the
+        // same finite snapshot directly after the existing HANDLE wait.
+        if self.user_event_readiness.has_pending() {
+            runner.send_event(Event::UserEvent(UserEventPlaceholder));
+        }
+
         // # Safety
         // The Windows API has no documented requirement for bitwise
         // initializing a `MSG` struct (it can be uninitialized memory for the C
@@ -404,8 +410,21 @@ impl<T: 'static> EventLoop<T> {
         let mut msg: MSG = unsafe { mem::zeroed() };
 
         loop {
+            if let Err(payload) = runner.take_panic_error() {
+                runner.reset_runner();
+                panic::resume_unwind(payload);
+            }
+            if runner.exit_code().is_some() || runner.interrupt_msg_dispatch.get() {
+                break;
+            }
             unsafe {
                 if PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) == false.into() {
+                    // PeekMessage also dispatches sent messages. A user callback
+                    // may have failed even when no posted message was returned.
+                    if let Err(payload) = runner.take_panic_error() {
+                        runner.reset_runner();
+                        panic::resume_unwind(payload);
+                    }
                     break;
                 }
 
@@ -420,25 +439,13 @@ impl<T: 'static> EventLoop<T> {
                 }
             }
 
-            if let Err(payload) = runner.take_panic_error() {
-                runner.reset_runner();
-                panic::resume_unwind(payload);
-            }
-
-            if let Some(_code) = runner.exit_code() {
-                break;
-            }
-
-            if runner.interrupt_msg_dispatch.get() {
-                break;
-            }
         }
     }
 
     pub fn create_proxy(&self) -> EventLoopProxy<T> {
         EventLoopProxy {
-            target_window: self.window_target.p.thread_msg_target,
             event_send: self.user_event_sender.clone(),
+            readiness: self.user_event_readiness.clone(),
         }
     }
 
@@ -619,6 +626,9 @@ fn dur2timeout(dur: Duration) -> u32 {
 
 impl<T> Drop for EventLoop<T> {
     fn drop(&mut self) {
+        // A proxy cannot send a bridge to a subsequently reused HWND. Workers
+        // publish under this same mutex; same-thread sends cannot race Drop.
+        self.user_event_readiness.lock().closed = true;
         unsafe {
             DestroyWindow(self.window_target.p.thread_msg_target);
         }
@@ -685,6 +695,7 @@ unsafe fn set_high_resolution_timer(timer: RawHandle, timeout: Duration) -> Resu
 /// including winits internal notifications about waiting and new messages arrival.
 fn wait_for_messages_impl(
     high_resolution_timer: &mut Option<OwnedHandle>,
+    user_event_signal: RawHandle,
     control_flow: ControlFlow,
     timeout: Option<Duration>,
 ) {
@@ -744,8 +755,8 @@ fn wait_for_messages_impl(
         //  2. We failed to get and set high resolution timer and we need something instead of it.
         let wait_duration_ms = timeout.map(dur2timeout).unwrap_or(INFINITE);
 
-        let (num_handles, raw_handles) =
-            if use_timer { (1, [high_resolution_timer.unwrap()]) } else { (0, [ptr::null_mut()]) };
+        let raw_handles = [user_event_signal, high_resolution_timer.unwrap_or(ptr::null_mut())];
+        let num_handles = if use_timer { 2 } else { 1 };
 
         // We must use `QS_ALLINPUT` to wake on accessibility messages.
         let result = MsgWaitForMultipleObjectsEx(
@@ -813,27 +824,197 @@ impl EventLoopThreadExecutor {
 
 type ThreadExecFn = Box<Box<dyn FnMut()>>;
 
-pub struct EventLoopProxy<T: 'static> {
+struct UserEventState {
+    // Excludes the finite prefix currently held by UserEventSnapshot. Payloads
+    // remain in the original mpsc channel until their user callback is entered.
+    pending: usize,
+    closed: bool,
+}
+
+struct UserEventReadiness {
+    signal: OwnedHandle,
     target_window: HWND,
+    thread_id: u32,
+    state: Mutex<UserEventState>,
+}
+
+impl UserEventReadiness {
+    fn create_signal() -> Result<OwnedHandle, EventLoopError> {
+        // Unnamed, manual reset, initially clear; CreateEvent grants the owner
+        // EVENT_MODIFY_STATE and SYNCHRONIZE. Arc retains it across every wait.
+        let signal = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if signal == 0 {
+            Err(os_error!(std::io::Error::last_os_error()).into())
+        } else {
+            Ok(unsafe { OwnedHandle::from_raw_handle(signal as RawHandle) })
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, UserEventState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.lock().pending != 0
+    }
+
+    fn set_signal(&self) -> std::io::Result<()> {
+        if unsafe { SetEvent(self.signal.as_raw_handle() as HANDLE) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn send<T>(&self, sender: &Sender<T>, event: T) -> Result<(), EventLoopClosed<T>> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(EventLoopClosed(event));
+        }
+        let needs_bridge = state.pending == 0;
+        if needs_bridge {
+            // Signal BEFORE accepting the payload, under the same mutex used
+            // by snapshot/reset. Failure returns ownership to the producer.
+            if let Err(error) = self.set_signal() {
+                state.closed = true;
+                tracing::error!(%error, "Failed to signal the owned user-event handle");
+                return Err(EventLoopClosed(event));
+            }
+        }
+        match sender.send(event) {
+            Ok(()) => state.pending += 1,
+            Err(error) => {
+                state.closed = true;
+                return Err(EventLoopClosed(error.0));
+            },
+        }
+        if needs_bridge {
+            self.notify_modal_loop();
+        }
+        Ok(())
+    }
+
+    // Called only for an empty-to-nonempty suffix, under state's mutex. The
+    // outer loop waits on the persistent HANDLE; Windows' native resize/menu
+    // modal loops can only enter us through WndProc. This is one mailbox with
+    // two OS service opportunities, not two delivery queues or a retry path.
+    fn notify_modal_loop(&self) {
+        // SendNotifyMessage is asynchronous ONLY across threads. A same-thread
+        // call enters WndProc synchronously and turns a callback which sends
+        // another user event into an unbounded runner-buffer recursion. Keep
+        // that case asynchronous with ONE coalesced posted marker. Both calls
+        // are safe under state's mutex and linearize before HWND destruction.
+        let same_thread = unsafe { GetCurrentThreadId() } == self.thread_id;
+        let sent = unsafe {
+            if same_thread {
+                PostMessageW(self.target_window, USER_EVENT_MSG_ID, 0, 0)
+            } else {
+                SendNotifyMessageW(self.target_window, USER_EVENT_MSG_ID, 0, 0)
+            }
+        };
+        let error = if sent == 0 { unsafe { GetLastError() } } else { 0 };
+        tracing::trace!(target: "winit::event_transport", event = "user-event-bridge",
+            same_thread, accepted = sent != 0, error);
+        if sent == 0 {
+            // In particular a full posted queue cannot lose an accepted item:
+            // its Event stays signaled. A failed bridge during a native modal
+            // which never returns cannot promise realtime service; there is no
+            // polling timer or unrelated-input assumption to disguise that.
+            tracing::warn!(error, "User-event modal bridge rejected");
+        }
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        runner: &'a EventLoopRunner<UserEventPlaceholder>,
+    ) -> std::io::Result<UserEventSnapshot<'a>> {
+        let mut state = self.lock();
+        if state.pending != 0 {
+            // Clear and reserve under the enqueue mutex. A sender arriving
+            // afterwards sets the Event again for its unreserved suffix.
+            if unsafe { ResetEvent(self.signal.as_raw_handle() as HANDLE) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(UserEventSnapshot {
+            remaining: mem::take(&mut state.pending),
+            readiness: self,
+            runner,
+        })
+    }
+}
+
+struct UserEventSnapshot<'a> {
+    remaining: usize,
+    readiness: &'a UserEventReadiness,
+    runner: &'a EventLoopRunner<UserEventPlaceholder>,
+}
+
+impl Drop for UserEventSnapshot<'_> {
+    fn drop(&mut self) {
+        if self.remaining == 0 {
+            return;
+        }
+        // A callback's exit/panic cannot orphan the rest of the reserved FIFO
+        // prefix. A later run_on_demand sees exactly that prefix, then any new
+        // suffix. Restoration is the same readiness protocol, not re-enqueue.
+        let mut state = self.readiness.lock();
+        state.pending += self.remaining;
+        if let Err(error) = self.readiness.set_signal() {
+            tracing::error!(%error, "Failed to restore the owned user-event signal");
+            self.runner.set_exit_code(1);
+        }
+    }
+}
+
+fn dispatch_event<T: 'static>(
+    event: Event<UserEventPlaceholder>,
+    receiver: &Receiver<T>,
+    readiness: &UserEventReadiness,
+    handler: &mut impl FnMut(Event<T>, &RootAEL),
+    target: &RootAEL,
+) {
+    match event.map_nonuser_event() {
+        Ok(event) => handler(event, target),
+        Err(_) => {
+            let runner = &target.p.runner_shared;
+            if runner.exit_code().is_some() {
+                return;
+            }
+            let mut snapshot = match readiness.snapshot(runner) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::error!(%error, "Failed to reset the owned user-event signal");
+                    runner.set_exit_code(1);
+                    return;
+                },
+            };
+            // Delayed/duplicate OS markers can legitimately find an empty
+            // snapshot. Never block in recv, or consume an uncounted new suffix.
+            while snapshot.remaining != 0 && runner.exit_code().is_none() {
+                let event = receiver.try_recv().expect("accepted user-event prefix missing");
+                snapshot.remaining -= 1;
+                handler(Event::UserEvent(event), target);
+            }
+        },
+    }
+}
+
+pub struct EventLoopProxy<T: 'static> {
     event_send: Sender<T>,
+    readiness: Arc<UserEventReadiness>,
 }
 unsafe impl<T: Send + 'static> Send for EventLoopProxy<T> {}
 
 impl<T: 'static> Clone for EventLoopProxy<T> {
     fn clone(&self) -> Self {
-        Self { target_window: self.target_window, event_send: self.event_send.clone() }
+        Self { event_send: self.event_send.clone(), readiness: self.readiness.clone() }
     }
 }
 
 impl<T: 'static> EventLoopProxy<T> {
     pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
-        self.event_send
-            .send(event)
-            .map(|result| {
-                unsafe { PostMessageW(self.target_window, USER_EVENT_MSG_ID.get(), 0, 0) };
-                result
-            })
-            .map_err(|e| EventLoopClosed(e.0))
+        self.readiness.send(&self.event_send, event)
     }
 }
 
@@ -889,7 +1070,9 @@ impl LazyMessageId {
 
 // Message sent by the `EventLoopProxy` when we want to wake up the thread.
 // WPARAM and LPARAM are unused.
-static USER_EVENT_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::WakeupMsg\0");
+// Private to Winit's hidden event-target window class; no fallible process-wide
+// registered-message allocation is needed on the completion callback path.
+const USER_EVENT_MSG_ID: u32 = WM_APP;
 // Message sent when we want to execute a closure in the thread.
 // WPARAM contains a Box<Box<dyn FnMut()>> that must be retrieved with `Box::from_raw`,
 // and LPARAM is unused.
@@ -1961,6 +2144,7 @@ unsafe fn public_window_callback_inner(
                     userdata.send_event(Event::WindowEvent {
                         window_id: RootWindowId(WindowId(window)),
                         event: WindowEvent::Touch(Touch {
+                            timestamp: None,
                             phase: if util::has_flag(input.dwFlags, TOUCHEVENTF_DOWN) {
                                 TouchPhase::Started
                             } else if util::has_flag(input.dwFlags, TOUCHEVENTF_UP) {
@@ -2106,6 +2290,7 @@ unsafe fn public_window_callback_inner(
                     userdata.send_event(Event::WindowEvent {
                         window_id: RootWindowId(WindowId(window)),
                         event: WindowEvent::Touch(Touch {
+                            timestamp: None,
                             phase: if util::has_flag(pointer_info.pointerFlags, POINTER_FLAG_DOWN) {
                                 TouchPhase::Started
                             } else if util::has_flag(pointer_info.pointerFlags, POINTER_FLAG_UP) {
@@ -2530,12 +2715,15 @@ unsafe extern "system" fn thread_event_target_callback(
             unsafe { DefWindowProcW(window, msg, wparam, lparam) }
         },
 
-        _ if msg == USER_EVENT_MSG_ID.get() => {
-            // synthesis a placeholder UserEvent, so that if the callback is
-            // re-entered it can be buffered for later delivery. the real
-            // user event is still in the mpsc channel and will be pulled
-            // once the placeholder event is delivered to the wrapper
-            // `event_handler`
+        USER_EVENT_MSG_ID => {
+            // Sent messages can enter while MsgWait/Peek is servicing a native
+            // modal. Preserve NewEvents-before-user-event ordering without
+            // entering the application's FnMut again during a callback.
+            if !userdata.event_loop_runner.should_buffer() {
+                userdata.event_loop_runner.wakeup();
+            }
+            // Reentry uses the existing runner buffer. Payloads remain in the
+            // one mpsc mailbox; a delayed marker may now find an empty snapshot.
             userdata.send_event(Event::UserEvent(UserEventPlaceholder));
             0
         },

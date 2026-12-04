@@ -349,6 +349,10 @@ pub enum WindowEvent {
     /// touchpad is being pressed) and stage (integer representing the click level).
     TouchpadPressure { device_id: DeviceId, pressure: f32, stage: i64 },
 
+    /// TrackPaint vendor patch: pressure metadata that the upstream event set cannot carry.
+    /// It never starts, moves or ends a pointer; it only qualifies the event it names.
+    PointerPressure(PointerPressure),
+
     /// Motion on some analog axis. May report data redundant to other, more specific events.
     AxisMotion { device_id: DeviceId, axis: AxisId, value: f64 },
 
@@ -363,6 +367,9 @@ pub enum WindowEvent {
     /// [`padding`]: https://developer.mozilla.org/en-US/docs/Web/CSS/padding
     /// [`transform`]: https://developer.mozilla.org/en-US/docs/Web/CSS/transform
     Touch(Touch),
+
+    /// Native tablet input, distinct from fingers and emulated mouse input.
+    Tablet(TabletEvent),
 
     /// The window's scale factor has changed.
     ///
@@ -840,6 +847,10 @@ pub enum TouchPhase {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Touch {
     pub device_id: DeviceId,
+    /// Original platform sample time, independent of event-loop delivery time.
+    /// iOS supplies UITouch's monotonic timestamp, including coalesced historical samples.
+    /// Other backends currently leave this absent. The epoch is platform-specific.
+    pub timestamp: Option<std::time::Duration>,
     pub phase: TouchPhase,
     pub location: PhysicalPosition<f64>,
     /// Describes how hard the screen was pressed. May be `None` if the platform
@@ -854,6 +865,45 @@ pub struct Touch {
     pub force: Option<Force>,
     /// Unique identifier of a finger.
     pub id: u64,
+}
+
+/// One native tablet sample. Positions are physical surface pixels, angles are radians,
+/// pressure is normalized, and absent hardware axes remain `None`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TabletEvent {
+    pub device_id: DeviceId,
+    pub pointer_id: u64,
+    pub timestamp: std::time::Duration,
+    pub phase: TabletPhase,
+    pub location: PhysicalPosition<f64>,
+    pub pressure: Option<f32>,
+    pub tilt: Option<(f32, f32)>,
+    pub twist: Option<f32>,
+    pub eraser: bool,
+    pub barrel_button: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabletPhase { Hover, Down, Move, Up, Leave, Cancel }
+
+/// TrackPaint vendor patch: see [`WindowEvent::PointerPressure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PointerPressure {
+    /// macOS: queued immediately before every primary-button press `MouseInput`. `Some` when
+    /// the press `NSEvent` itself is a tablet point (`NSEventSubtypeTabletPoint`) and therefore
+    /// carries the pen's pressure; `None` when the press does not establish pressure (mouse,
+    /// trackpad). Force Touch pressure keeps arriving through `TouchpadPressure`.
+    MouseDown { pressure: Option<f32> },
+    /// macOS: queued immediately before the `CursorMoved` of a tablet-point drag `NSEvent`.
+    TabletDrag { pressure: f32 },
+    /// iOS: the next `Touch` with this `id` carries a force that UIKit marked as expecting an
+    /// update (`estimatedPropertiesExpectingUpdates` contains `.force`).
+    TouchForceEstimated { id: u64, update_index: u64 },
+    /// iOS: `touchesEstimatedPropertiesUpdated:` delivered the final force for the sample
+    /// whose `estimationUpdateIndex` is `update_index`. UIKit also calls it when an update is
+    /// no longer expected; `estimated` is then true when `estimatedProperties` still contains
+    /// `.force`, i.e. `force` may be the original estimate rather than a measurement.
+    TouchForceUpdated { update_index: u64, force: Force, estimated: bool },
 }
 
 /// Describes the force of a touch event
@@ -1080,6 +1130,7 @@ mod tests {
                 with_window_event(TouchpadPressure { device_id: did, pressure: 0.0, stage: 0 });
                 with_window_event(AxisMotion { device_id: did, axis: 0, value: 0.0 });
                 with_window_event(Touch(event::Touch {
+                    timestamp: None,
                     device_id: did,
                     phase: event::TouchPhase::Started,
                     location: (0.0, 0.0).into(),
@@ -1169,6 +1220,7 @@ mod tests {
         HashSet::new().insert(event::Ime::Enabled);
 
         let _ = event::Touch {
+            timestamp: None,
             device_id: did,
             phase: event::TouchPhase::Started,
             location: (0.0, 0.0).into(),

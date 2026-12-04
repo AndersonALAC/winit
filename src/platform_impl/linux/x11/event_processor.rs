@@ -297,15 +297,38 @@ impl EventProcessor {
 
                         let xev: &xinput2::XIRawEvent = unsafe { xev.as_event() };
                         self.xinput2_raw_key_input(xev, state, &mut callback);
-                    },
+                    }
 
                     xinput2::XI_HierarchyChanged => {
                         let xev: &XIHierarchyEvent = unsafe { xev.as_event() };
                         self.xinput2_hierarchy_changed(xev, &mut callback);
-                    },
-                    _ => {},
+                    }
+                    xinput2::XI_DeviceChanged => {
+                        let event: &xinput2::XIDeviceChangedEvent = unsafe { xev.as_event() };
+                        // A master switching between mouse and pen does not change the
+                        // physical pen's capabilities or interrupt its captured contact.
+                        if event.reason == xinput2::XIDeviceChange {
+                            let cancelled = self
+                                .devices
+                                .borrow_mut()
+                                .get_mut(&DeviceId(event.sourceid as u16))
+                                .and_then(|d| d.tablet.as_mut())
+                                .and_then(|t| t.cancel());
+                            if let Some((window, sample)) = cancelled {
+                                callback(
+                                    &self.target,
+                                    Event::WindowEvent {
+                                        window_id: mkwid(window),
+                                        event: WindowEvent::Tablet(sample),
+                                    },
+                                );
+                            }
+                            self.init_device(event.sourceid as u16);
+                        }
+                    }
+                    _ => {}
                 }
-            },
+            }
             _ => {
                 if event_type == self.xkbext.first_event as _ {
                     let xev: &XkbAnyEvent = unsafe { &*(xev as *const _ as *const XkbAnyEvent) };
@@ -359,7 +382,10 @@ impl EventProcessor {
         let mut devices = self.devices.borrow_mut();
         if let Some(info) = DeviceInfo::get(&window_target.xconn, device as _) {
             for info in info.iter() {
-                devices.insert(DeviceId(info.deviceid as _), Device::new(info));
+                devices.insert(
+                    DeviceId(info.deviceid as _),
+                    Device::new(info, &window_target.xconn),
+                );
             }
         }
     }
@@ -1038,10 +1064,48 @@ impl EventProcessor {
         xkb_state.update_modifiers(mask, 0, 0, 0, 0, Self::core_keyboard_group(state));
         let mods: ModifiersState = xkb_state.modifiers().into();
 
-        let event =
-            Event::WindowEvent { window_id, event: WindowEvent::ModifiersChanged(mods.into()) };
+        let event = Event::WindowEvent {
+            window_id,
+            event: WindowEvent::ModifiersChanged(mods.into()),
+        };
 
         callback(&self.target, event);
+    }
+
+    fn xinput2_tablet_input<T: 'static, F>(
+        &self,
+        event: &XIDeviceEvent,
+        button: Option<ElementState>,
+        mut callback: F,
+    ) -> bool
+    where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        let sample = {
+            let mut devices = self.devices.borrow_mut();
+            let Some(tablet) = devices
+                .get_mut(&DeviceId(event.sourceid as u16))
+                .and_then(|d| d.tablet.as_mut())
+            else {
+                return false;
+            };
+            tablet.sample(event, button)
+        };
+        if self
+            .with_window(event.event as u32, |window| {
+                window.shared_state_lock().cursor_pos = Some((event.event_x, event.event_y));
+            })
+            .is_some()
+        {
+            callback(
+                &self.target,
+                Event::WindowEvent {
+                    window_id: mkwid(event.event as u32),
+                    event: WindowEvent::Tablet(sample),
+                },
+            );
+        }
+        true
     }
 
     fn xinput2_button_input<T: 'static, F>(
@@ -1059,21 +1123,31 @@ impl EventProcessor {
         // Set the timestamp.
         wt.xconn.set_timestamp(event.time as xproto::Timestamp);
 
+        if self.xinput2_tablet_input(event, Some(state), &mut callback) {
+            return;
+        }
+
         // Deliver multi-touch events instead of emulated mouse events.
         if (event.flags & xinput2::XIPointerEmulated) != 0 {
             return;
         }
 
         let event = match event.detail as u32 {
-            xlib::Button1 => {
-                WindowEvent::MouseInput { device_id, state, button: MouseButton::Left }
+            xlib::Button1 => WindowEvent::MouseInput {
+                device_id,
+                state,
+                button: MouseButton::Left,
             },
-            xlib::Button2 => {
-                WindowEvent::MouseInput { device_id, state, button: MouseButton::Middle }
+            xlib::Button2 => WindowEvent::MouseInput {
+                device_id,
+                state,
+                button: MouseButton::Middle,
             },
 
-            xlib::Button3 => {
-                WindowEvent::MouseInput { device_id, state, button: MouseButton::Right }
+            xlib::Button3 => WindowEvent::MouseInput {
+                device_id,
+                state,
+                button: MouseButton::Right,
             },
 
             // Suppress emulated scroll wheel clicks, since we handle the real motion events for
@@ -1109,6 +1183,10 @@ impl EventProcessor {
 
         // Set the timestamp.
         wt.xconn.set_timestamp(event.time as xproto::Timestamp);
+
+        if self.xinput2_tablet_input(event, None, &mut callback) {
+            return;
+        }
 
         let device_id = mkdid(event.deviceid as xinput::DeviceId);
         let window = event.event as xproto::Window;
@@ -1353,7 +1431,25 @@ impl EventProcessor {
                 window.shared_state_lock().has_focus = false;
             }
 
-            let event = Event::WindowEvent { window_id, event: WindowEvent::Focused(false) };
+            let cancelled: Vec<_> = self
+                .devices
+                .borrow_mut()
+                .values_mut()
+                .filter_map(|d| d.tablet.as_mut().and_then(|t| t.cancel_window(window)))
+                .collect();
+            for (window, sample) in cancelled {
+                callback(
+                    &self.target,
+                    Event::WindowEvent {
+                        window_id: mkwid(window),
+                        event: WindowEvent::Tablet(sample),
+                    },
+                );
+            }
+            let event = Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Focused(false),
+            };
             callback(&self.target, event)
         }
     }
@@ -1393,6 +1489,7 @@ impl EventProcessor {
             let event = Event::WindowEvent {
                 window_id,
                 event: WindowEvent::Touch(Touch {
+                    timestamp: None,
                     device_id: mkdid(xev.deviceid as xinput::DeviceId),
                     phase,
                     location,
@@ -1522,17 +1619,45 @@ impl EventProcessor {
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
         let infos = unsafe { slice::from_raw_parts(xev.info, xev.num_info as usize) };
         for info in infos {
-            if 0 != info.flags & (xinput2::XISlaveAdded | xinput2::XIMasterAdded) {
+            if 0 != info.flags
+                & (xinput2::XISlaveAdded | xinput2::XIMasterAdded | xinput2::XIDeviceEnabled)
+            {
                 self.init_device(info.deviceid as xinput::DeviceId);
-                callback(&self.target, Event::DeviceEvent {
-                    device_id: mkdid(info.deviceid as xinput::DeviceId),
-                    event: DeviceEvent::Added,
-                });
-            } else if 0 != info.flags & (xinput2::XISlaveRemoved | xinput2::XIMasterRemoved) {
-                callback(&self.target, Event::DeviceEvent {
-                    device_id: mkdid(info.deviceid as xinput::DeviceId),
-                    event: DeviceEvent::Removed,
-                });
+                callback(
+                    &self.target,
+                    Event::DeviceEvent {
+                        device_id: mkdid(info.deviceid as xinput::DeviceId),
+                        event: DeviceEvent::Added,
+                    },
+                );
+            } else if 0
+                != info.flags
+                    & (xinput2::XISlaveRemoved
+                        | xinput2::XIMasterRemoved
+                        | xinput2::XIDeviceDisabled)
+            {
+                let removed = self
+                    .devices
+                    .borrow_mut()
+                    .remove(&DeviceId(info.deviceid as u16));
+                if let Some((window, sample)) =
+                    removed.and_then(|mut d| d.tablet.as_mut().and_then(|t| t.cancel()))
+                {
+                    callback(
+                        &self.target,
+                        Event::WindowEvent {
+                            window_id: mkwid(window),
+                            event: WindowEvent::Tablet(sample),
+                        },
+                    );
+                }
+                callback(
+                    &self.target,
+                    Event::DeviceEvent {
+                        device_id: mkdid(info.deviceid as xinput::DeviceId),
+                        event: DeviceEvent::Removed,
+                    },
+                );
                 let mut devices = self.devices.borrow_mut();
                 devices.remove(&DeviceId(info.deviceid as xinput::DeviceId));
             }

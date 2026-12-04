@@ -6,7 +6,7 @@ use std::time::Instant;
 use objc2::rc::Retained;
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSRunningApplication,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply, NSRunningApplication,
 };
 use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
 
@@ -64,6 +64,28 @@ declare_class!(
         #[method(applicationDidFinishLaunching:)]
         fn app_did_finish_launching(&self, notification: &NSNotification) {
             self.did_finish_launching(notification)
+        }
+
+        // TrackPaint must finish accepted edits and its automatic document write before exit.
+        // AppKit's default terminate: otherwise skips WindowEvent::CloseRequested completely.
+        #[method(applicationShouldTerminate:)]
+        fn app_should_terminate(&self, app: &NSApplication) -> NSApplicationTerminateReply {
+            if self.ivars().exit.get() || !self.ivars().is_running.get() {
+                return NSApplicationTerminateReply::NSTerminateNow;
+            }
+            let mut requested = false;
+            for window in app.windows() {
+                if window.is_kind_of::<super::window::WinitWindow>() {
+                    // SAFETY: AppKit supplied this live window on its main thread.
+                    unsafe { window.performClose(None) };
+                    requested = true;
+                }
+            }
+            if requested {
+                NSApplicationTerminateReply::NSTerminateCancel
+            } else {
+                NSApplicationTerminateReply::NSTerminateNow
+            }
         }
 
         #[method(applicationWillTerminate:)]

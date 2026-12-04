@@ -26,6 +26,8 @@ use crate::window::{
 };
 
 mod keycodes;
+mod tablet;
+mod insets;
 
 pub(crate) use crate::cursor::{
     NoCustomCursor as PlatformCustomCursor, NoCustomCursor as PlatformCustomCursorSource,
@@ -220,7 +222,10 @@ impl<T: 'static> EventLoop<T> {
                 MainEvent::WindowResized { .. } => resized = true,
                 MainEvent::RedrawNeeded { .. } => pending_redraw = true,
                 MainEvent::ContentRectChanged { .. } => {
-                    warn!("TODO: find a way to notify application of content rect change");
+                    // The drawable may be unchanged while system bars or the IME move the safe
+                    // content rectangle. Wake layout consumers so they query content_rect again.
+                    resized = true;
+                    pending_redraw = true;
                 },
                 MainEvent::GainedFocus => {
                     HAS_FOCUS.store(true, Ordering::Relaxed);
@@ -377,6 +382,13 @@ impl<T: 'static> EventLoop<T> {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
 
+                tablet::emit(android_app, motion_event, device_id, |sample| {
+                    callback(event::Event::WindowEvent {
+                        window_id,
+                        event: event::WindowEvent::Tablet(sample),
+                    }, self.window_target());
+                });
+
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {
                         Some(event::TouchPhase::Started)
@@ -402,6 +414,8 @@ impl<T: 'static> EventLoop<T> {
                         };
 
                     for pointer in pointers {
+                        if matches!(pointer.tool_type(), android_activity::input::ToolType::Stylus
+                            | android_activity::input::ToolType::Eraser) { continue; }
                         let location =
                             PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
                         trace!(
@@ -411,6 +425,8 @@ impl<T: 'static> EventLoop<T> {
                         let event = event::Event::WindowEvent {
                             window_id,
                             event: event::WindowEvent::Touch(event::Touch {
+                                timestamp: u64::try_from(motion_event.event_time()).ok()
+                                    .map(std::time::Duration::from_nanos),
                                 device_id,
                                 phase,
                                 location,
@@ -1024,7 +1040,7 @@ impl Window {
     }
 
     pub fn content_rect(&self) -> Rect {
-        self.app.content_rect()
+        insets::content_rect(&self.app).unwrap_or_else(|| self.app.content_rect())
     }
 
     pub fn set_theme(&self, _theme: Option<Theme>) {}

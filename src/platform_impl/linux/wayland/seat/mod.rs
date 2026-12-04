@@ -23,6 +23,7 @@ mod keyboard;
 mod pointer;
 mod text_input;
 mod touch;
+pub(crate) mod tablet;
 
 pub use pointer::relative_pointer::RelativePointerState;
 pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
@@ -34,6 +35,7 @@ use touch::TouchPoint;
 
 #[derive(Debug, Default)]
 pub struct WinitSeatState {
+    pub(crate) tablet: Option<wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2>,
     /// The pointer bound on the seat.
     pointer: Option<Arc<ThemedPointer<WinitPointerData>>>,
 
@@ -206,6 +208,9 @@ impl SeatHandler for WinitState {
         seat: WlSeat,
     ) {
         self.seats.insert(seat.id(), WinitSeatState::new());
+        if let Some(manager) = &self.tablet_manager {
+            self.seats.get_mut(&seat.id()).unwrap().tablet = Some(manager.get_tablet_seat(&seat, _queue_handle, ()));
+        }
     }
 
     fn remove_seat(

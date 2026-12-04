@@ -7,8 +7,8 @@ use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
-    NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSApplication, NSCursor, NSEvent, NSEventPhase, NSEventSubtype, NSResponder,
+    NSTextInputClient, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
@@ -26,8 +26,8 @@ use super::window::WinitWindow;
 use super::DEVICE_ID;
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{
-    DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
-    WindowEvent,
+    DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta,
+    PointerPressure, TouchPhase, WindowEvent,
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
 use crate::platform::macos::OptionAsAlt;
@@ -629,6 +629,12 @@ declare_class!(
 
         #[method(mouseDragged:)]
         fn mouse_dragged(&self, event: &NSEvent) {
+            // TrackPaint: a tablet drag carries the pen's pressure on the drag event itself.
+            if let Some(pressure) = tablet_point_pressure(event) {
+                self.queue_event(WindowEvent::PointerPressure(PointerPressure::TabletDrag {
+                    pressure,
+                }));
+            }
             self.mouse_motion(event);
         }
 
@@ -1051,6 +1057,14 @@ impl WinitView {
 
         self.update_modifiers(event, false);
 
+        if button == MouseButton::Left && button_state == ElementState::Pressed {
+            // TrackPaint: every primary press states whether it established pressure, so a
+            // tablet press never lends its pressure to a later mouse press.
+            self.queue_event(WindowEvent::PointerPressure(PointerPressure::MouseDown {
+                pressure: tablet_point_pressure(event),
+            }));
+        }
+
         self.queue_event(WindowEvent::MouseInput {
             device_id: DEVICE_ID,
             state: button_state,
@@ -1084,6 +1098,17 @@ impl WinitView {
             position: view_point.to_physical(self.scale_factor()),
         });
     }
+}
+
+/// TrackPaint: the pen pressure of a tablet-point mouse event. Only the tablet subtype is
+/// capability evidence: an ordinary mouse reports a binary pressure, and `stage` may only be read
+/// on pressure events (reading it on a mouse event raises an Objective-C exception).
+fn tablet_point_pressure(event: &NSEvent) -> Option<f32> {
+    if unsafe { event.subtype() } != NSEventSubtype::TabletPoint {
+        return None;
+    }
+    let pressure = unsafe { event.pressure() };
+    pressure.is_finite().then(|| pressure.clamp(0.0, 1.0))
 }
 
 /// Get the mouse button from the NSEvent.
