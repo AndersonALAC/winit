@@ -5,9 +5,19 @@ use std::cell::{Cell, RefCell};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 thread_local! {
+    static NEXT_DELIVERY: Cell<u64> = const { Cell::new(0) };
     static NEXT_ID: Cell<u64> = const { Cell::new(0) };
     static CURRENT: RefCell<Option<Batch>> = const { RefCell::new(None) };
     static RUN_LOOP_PASS: Cell<u64> = const { Cell::new(0) };
+}
+
+// Multiple UIKit callbacks may share the same outer run-loop batch.
+pub(super) fn next_touch_delivery() -> u64 {
+    NEXT_DELIVERY.with(|next| {
+        let id = next.get().wrapping_add(1);
+        next.set(id);
+        id
+    })
 }
 
 struct Batch {

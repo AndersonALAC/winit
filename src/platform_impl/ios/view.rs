@@ -17,7 +17,7 @@ use super::app_state::{self, EventWrapper};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
 use crate::event::{
-    ElementState, Event, Force, KeyEvent, PointerPressure, Touch, TouchPhase, WindowEvent,
+    ElementState, Event, Force, KeyEvent, PointerPressure, Touch, TouchForecast, TouchPhase, WindowEvent,
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
 use crate::platform_impl::platform::DEVICE_ID;
@@ -183,47 +183,23 @@ declare_class!(
         }
 
         #[method(touchesBegan:withEvent:)]
-        fn touches_began(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            for touch in touches {
-                super::native_batch::trace_touch("Began", touch.timestamp());
-            }
-            self.handle_touches(touches)
+        fn touches_began(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.deliver_touches(touches, event, "Began", false);
         }
 
         #[method(touchesMoved:withEvent:)]
         fn touches_moved(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            for touch in touches {
-                super::native_batch::trace_touch("Moved", touch.timestamp());
-            }
-            let Some(event) = event else {
-                self.handle_touches(touches);
-                return;
-            };
-
-            for touch in touches {
-                let touch_id = touch as *const UITouch as u64;
-                if let Some(samples) = unsafe { event.coalescedTouchesForTouch(touch) } {
-                    self.handle_touch_samples(samples.iter().map(|sample| (sample, touch_id)));
-                } else {
-                    self.handle_touch_samples(std::iter::once((touch, touch_id)));
-                }
-            }
+            self.deliver_touches(touches, event, "Moved", false);
         }
 
         #[method(touchesEnded:withEvent:)]
         fn touches_ended(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            for touch in touches {
-                super::native_batch::trace_touch("Ended", touch.timestamp());
-            }
-            self.handle_touches(touches)
+            self.deliver_touches(touches, None, "Ended", true);
         }
 
         #[method(touchesCancelled:withEvent:)]
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            for touch in touches {
-                super::native_batch::trace_touch("Cancelled", touch.timestamp());
-            }
-            self.handle_touches(touches)
+            self.deliver_touches(touches, None, "Cancelled", true);
         }
 
         // TrackPaint: UIKit delivers the final value of a Pencil force it first reported as an
@@ -601,31 +577,76 @@ impl WinitView {
         }
     }
 
-    fn handle_touches(&self, touches: &NSSet<UITouch>) {
-        self.handle_touch_samples(
-            touches
-                .into_iter()
-                .map(|touch| (touch, touch as *const UITouch as u64)),
-        );
+    fn physical_touch_location(&self, touch: &UITouch) -> PhysicalPosition<f64> {
+        let point = if touch.r#type() == UITouchType::Pencil {
+            unsafe { touch.preciseLocationInView(None) }
+        } else {
+            touch.locationInView(None)
+        };
+        PhysicalPosition::from_logical::<(f64, f64), f64>(
+            (point.x as f64, point.y as f64), self.contentScaleFactor() as f64,
+        )
+    }
+
+    fn deliver_touches(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>,
+                       phase: &'static str, terminal: bool) {
+        let window_id = RootWindowId(self.window().unwrap().id());
+        let delivery_id = super::native_batch::next_touch_delivery();
+        let mut events = Vec::new();
+        let timestamp = |touch: &UITouch| {
+            std::time::Duration::try_from_secs_f64(touch.timestamp()).ok()
+                .and_then(|t| u64::try_from(t.as_nanos()).ok())
+        };
+        for touch in touches {
+            super::native_batch::trace_touch(phase, touch.timestamp());
+            let contact_id = touch as *const UITouch as u64;
+            let mut forecast = TouchForecast {
+                window_id, contact_id, delivery_id, actual_through_ns: None, samples: Vec::new(),
+            };
+            if terminal {
+                forecast.enqueue();
+                self.handle_touch_samples(std::iter::once(touch), contact_id, false, &mut events);
+                continue;
+            }
+            let actual = event.and_then(|e| unsafe { e.coalescedTouchesForTouch(touch) });
+            let mut through = timestamp(touch);
+            if let Some(batch) = actual.as_ref().filter(|batch| batch.count() != 0) {
+                // UIKit returns the actual samples in chronological order, including the original.
+                self.handle_touch_samples(batch.iter().inspect(|sample| through = timestamp(sample)),
+                                          contact_id, phase == "Began", &mut events);
+            } else {
+                self.handle_touch_samples(std::iter::once(touch), contact_id, false, &mut events);
+            }
+            if through.is_none() { continue; }
+            forecast.actual_through_ns = through;
+            if let (Some(mut last), Some(predicted)) =
+                (through, event.and_then(|e| unsafe { e.predictedTouchesForTouch(touch) }))
+            {
+                for sample in predicted.iter().take(8) {
+                    let Some(ns) = timestamp(sample) else { continue };
+                    let point = self.physical_touch_location(sample);
+                    if ns > last && point.x.is_finite() && point.y.is_finite() {
+                        forecast.samples.push((ns, point));
+                        last = ns;
+                    }
+                }
+            }
+            forecast.enqueue();
+        }
+        app_state::handle_nonuser_events(MainThreadMarker::new().unwrap(), events);
     }
 
     fn handle_touch_samples<'a>(
         &self,
-        touches: impl IntoIterator<Item = (&'a UITouch, u64)>,
+        touches: impl IntoIterator<Item = &'a UITouch>,
+        touch_id: u64,
+        coalesced_begin: bool,
+        touch_events: &mut Vec<EventWrapper>,
     ) {
         let window = self.window().unwrap();
-        let mut touch_events = Vec::new();
         let os_supports_force = app_state::os_capabilities().force_touch;
-        for (touch, touch_id) in touches {
+        for (index, touch) in touches.into_iter().enumerate() {
             let touch_type = touch.r#type();
-            // Apple Pencil reports a sub-point precise location for drawing; the plain location
-            // is rounded for hit testing and turns slow strokes into stair-stepped wobble.
-            // Fingers keep the hit-testing location.
-            let logical_location = if touch_type == UITouchType::Pencil {
-                unsafe { touch.preciseLocationInView(None) }
-            } else {
-                touch.locationInView(None)
-            };
             let force = if os_supports_force { self.touch_force(touch) } else { None };
             // TrackPaint: announce a force UIKit will update before the sample that carries it.
             if force.is_some()
@@ -643,7 +664,10 @@ impl WinitView {
                 }
             }
             let phase = touch.phase();
+            // A coalesced Down batch still establishes exactly one owner.
             let phase = match phase {
+                _ if coalesced_begin && index == 0 => TouchPhase::Started,
+                UITouchPhase::Began if coalesced_begin => TouchPhase::Moved,
                 UITouchPhase::Began => TouchPhase::Started,
                 UITouchPhase::Moved => TouchPhase::Moved,
                 // UIKit may include stationary historical samples in a coalesced move batch.
@@ -653,13 +677,7 @@ impl WinitView {
                 _ => panic!("unexpected touch phase: {phase:?}"),
             };
 
-            let physical_location = {
-                let scale_factor = self.contentScaleFactor();
-                PhysicalPosition::from_logical::<(f64, f64), f64>(
-                    (logical_location.x as _, logical_location.y as _),
-                    scale_factor as f64,
-                )
-            };
+            let physical_location = self.physical_touch_location(touch);
             touch_events.push(EventWrapper::StaticEvent(Event::WindowEvent {
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::Touch(Touch {
@@ -672,8 +690,6 @@ impl WinitView {
                 }),
             }));
         }
-        let mtm = MainThreadMarker::new().unwrap();
-        app_state::handle_nonuser_events(mtm, touch_events);
     }
 
     fn handle_insert_text(&self, text: &NSString) {

@@ -466,6 +466,53 @@ impl DeviceId {
     }
 }
 
+/// Replacement forecast for one UIKit delivery. These values are display-only.
+#[cfg(target_os = "ios")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TouchForecast {
+    /// Window in whose physical coordinates the knots were sampled.
+    pub window_id: WindowId,
+    /// Original UIKit touch identity, shared with the actual samples.
+    pub contact_id: u64,
+    /// One sequence number per UIKit callback.
+    pub delivery_id: u64,
+    /// None invalidates this contact before its terminal event.
+    pub actual_through_ns: Option<u64>,
+    /// Strictly increasing host timestamps and positions in physical window pixels.
+    pub samples: Vec<(u64, PhysicalPosition<f64>)>,
+}
+
+// Keep this platform channel separate from both exhaustive public event
+// enums. Reentrant UIKit callbacks can be queued by AppState. Release each
+// forecast only at its original window/contact/actual FIFO watermark.
+#[cfg(target_os = "ios")]
+thread_local! {
+    static FORECASTS: std::cell::RefCell<std::collections::VecDeque<TouchForecast>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+#[cfg(target_os = "ios")]
+impl TouchForecast {
+    pub(crate) fn enqueue(self) {
+        FORECASTS.with_borrow_mut(|queue| {
+            if queue.len() == 64 { queue.pop_front(); }
+            queue.push_back(self);
+        });
+    }
+
+    /// Consume the forecast for the final actual sample, or an invalidation
+    /// for a terminal sample. Earlier coalesced samples have no forecast.
+    pub fn take_for_delivery(window: WindowId, actual: &Touch) -> Option<Self> {
+        let terminal = matches!(actual.phase, TouchPhase::Ended | TouchPhase::Cancelled);
+        let through = if terminal { None } else { Some(actual.timestamp?.as_nanos().try_into().ok()?) };
+        FORECASTS.with_borrow_mut(|queue| {
+            let index = queue.iter().position(|f| f.window_id == window
+                && f.contact_id == actual.id && f.actual_through_ns == through)?;
+            queue.remove(index)
+        })
+    }
+}
+
 /// Represents raw hardware events that are not associated with any particular window.
 ///
 /// Useful for interactions that diverge significantly from a conventional 2D GUI, such as 3D camera
